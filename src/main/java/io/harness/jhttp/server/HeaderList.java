@@ -33,6 +33,7 @@ public class HeaderList {
      */
     public void addHeader(String name, String value) {
         headers.add(new Header(name, value));
+        headers.add(new Header(name, value));
     }
 
     /**
