@@ -1,0 +1,135 @@
+pipeline:
+  tags: {}
+  projectIdentifier: anuragworkspace
+  orgIdentifier: default
+  stages:
+    - stage:
+        name: run
+        identifier: run
+        description: ""
+        type: CI
+        spec:
+          cloneCodebase: false
+          caching:
+            enabled: false
+            override: false
+            paths: []
+          buildIntelligence:
+            enabled: false
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+          execution:
+            steps:
+              - step:
+                  type: GitClone
+                  name: GitClone_1
+                  identifier: GitClone_1
+                  spec:
+                    connectorRef: jamieharness
+                    repoName: HCli
+                    cloneDirectory: /opt/harness/HCli
+                    build:
+                      type: branch
+                      spec:
+                        branch: main
+              - step:
+                  type: GitClone
+                  name: GitClone_2
+                  identifier: GitClone_2
+                  spec:
+                    connectorRef: jamieharness
+                    repoName: agents
+                    cloneDirectory: /opt/harness/agents
+                    build:
+                      type: branch
+                      spec:
+                        branch: main
+              - step:
+                  type: Run
+                  name: printenv
+                  identifier: Run_2
+                  spec:
+                    shell: Sh
+                    command: printenv
+              - step:
+                  type: Run
+                  name: Run_1
+                  identifier: Run_1
+                  spec:
+                    shell: Sh
+                    command: |-
+                      #!/usr/bin/env bash
+
+                      # ===========================================================================
+                      # Paths (CI layout). agents repo must contain your EDITED pytest plugin.
+                      # ===========================================================================
+                      export TOOLS_DIR=/opt/harness
+                      export REPO_DIR=/harness
+                      export HCLI_BIN="$TOOLS_DIR/hcli/hcli"
+                      export AGENTS_DIR="$TOOLS_DIR/agents"
+                      mkdir -p "$TOOLS_DIR" "$REPO_DIR"
+
+                      # --- 1. Clone + build hcli, clone agents (skip if already present) ---------
+                      ( cd "$TOOLS_DIR/HCli" && make build )
+                      mkdir -p "$TOOLS_DIR/hcli" && cp "$TOOLS_DIR/HCli/hcli" "$HCLI_BIN"
+
+                      # --- 2. Example project -> repo root, make it a git repo -------------------
+                      cp -R "$AGENTS_DIR/pytest-plugin/examples/per_test_coverage/." "$REPO_DIR/"
+                      cd "$REPO_DIR"
+                      git init -q && git config user.email ci@harness.io && git config user.name ci
+                      git add -A && git commit -qm example >/dev/null
+                      # The v2 agent overwrites PYTHONPATH with its own dir, so `from src...` won't
+                      # resolve via PYTHONPATH. A root conftest.py makes pytest put the repo root on
+                      # sys.path regardless. (No effect on coverage; just fixes imports.)
+                      : > "$REPO_DIR/conftest.py"
+
+                      # --- 3. Build an OVERRIDE agent zip from the edited plugin -----------------
+                      #    Layout hcli expects when it unzips <base>/python/python-agent-v2.zip:
+                      #      harness/python-agent-v2/harness_ti_pytest_plugin/__init__.py   <- runs
+                      #      harness/python-agent-v2/harness_ti_pytest_plugin.py            <- also swap
+                      #      harness/python-agent-v2/modifytox.py
+                      PLUGIN_SRC="$AGENTS_DIR/pytest-plugin/harness_ti_pytest_plugin_old/harness_ti_pytest_plugin.py"
+                      MODIFYTOX="$AGENTS_DIR/python-agent-v2-scripts/modifytox.py"
+
+                      SERVE_DIR=$(mktemp -d)
+                      STAGE="$SERVE_DIR/stage/harness/python-agent-v2"
+                      mkdir -p "$STAGE/harness_ti_pytest_plugin" "$SERVE_DIR/python"
+                      cp "$PLUGIN_SRC" "$STAGE/harness_ti_pytest_plugin/__init__.py"   # package form (wins)
+                      cp "$PLUGIN_SRC" "$STAGE/harness_ti_pytest_plugin.py"           # flat form
+                      cp "$MODIFYTOX" "$STAGE/modifytox.py"
+                      ( cd "$SERVE_DIR/stage" && zip -qr "$SERVE_DIR/python/python-agent-v2.zip" harness )
+
+                      # --- 4. Serve it and point hcli's download base at it ----------------------
+                      PORT=8199
+                      ( cd "$SERVE_DIR" && python3 -m http.server "$PORT" >/tmp/agentserve.log 2>&1 & echo $! > /tmp/agentserve.pid )
+                      trap 'kill "$(cat /tmp/agentserve.pid)" 2>/dev/null || true' EXIT
+                      sleep 1
+                      curl -fsSI "http://127.0.0.1:$PORT/python/python-agent-v2.zip" >/dev/null   # sanity
+                      export HARNESS_TI_BASE_URL="http://127.0.0.1:$PORT"
+
+                      # --- 5. Python deps (do NOT pip-install the plugin; the zip provides it) ---
+                      pip install pytest pytest-cov coverage pyyaml
+
+                      # --- 6. Coverage env. (CI already exports HARNESS_PIPELINE_ID/ORG/PROJECT/
+                      #        BUILD/EXECUTION/ACCOUNT/TI_SERVICE_* — leave those as-is.)
+                      #        HTX_DISABLE_COVERAGE must stay UNSET (any value disables coverage). --
+                      unset HTX_DISABLE_COVERAGE ENABLE_HTX_AGENT 2>/dev/null || true
+                      export TI_V2=1
+                      export TI_COVERAGE_ENABLED=true
+                      export TI_COVERAGE_SOURCE=src                          # example's code lives in src/
+                      export TI_COVERAGE_OUTPUT_PATH="$REPO_DIR/ti_out/coverage"
+                      mkdir -p "$TI_COVERAGE_OUTPUT_PATH"
+
+                      # --- 7. Run ----------------------------------------------------------------
+                      "$HCLI_BIN" htx --language python --stdout -- pytest -v tests
+
+                      # --- 8. Verify -------------------------------------------------------------
+                      echo "=== coverage output ==="
+                      ls -la "$TI_COVERAGE_OUTPUT_PATH"/
+                      cat "$TI_COVERAGE_OUTPUT_PATH"/*_tiRunner.json 2>/dev/null | head
+  identifier: testy_test_build_deploy
+  name: testy_test_build_deploy
